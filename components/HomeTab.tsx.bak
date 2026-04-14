@@ -1,0 +1,328 @@
+'use client'
+import { useState } from 'react'
+import { useStore } from '@/lib/store'
+import {
+  MONTHS, DAYS_OF_WEEK,
+  getDaysInMonth, getFirstDayOfMonth,
+  shorten, getBinDaysForMonth, getNextBinDays, BIN_CONFIG
+} from '@/lib/utils'
+import { Download, Loader2 } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+
+// ─── PDF calendar generation ──────────────────────────────────────────────────
+async function downloadSchedulePdf(
+  year: number,
+  month: number,
+  sched: Record<number, { kitchen: string | null; washroom: string[] | null }>,
+) {
+  const { default: jsPDF } = await import('jspdf')
+
+  // Landscape A4: 297 × 210 mm
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+  const PW = 297, PH = 210
+  const MARGIN = 8
+  const monthName = MONTHS[month]
+  const total = getDaysInMonth(year, month)
+  const firstDow = new Date(year, month, 1).getDay() // 0=Sun
+  const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+  const WASHROOM_DOW = new Set([1, 3, 5])
+
+  // Colours
+  const PRIMARY   = [67,  97,  238] as const  // indigo
+  const AMBER_BG  = [255, 251, 235] as const
+  const AMBER_TXT = [120,  80,  10] as const
+  const BLUE_BG   = [235, 243, 255] as const
+  const BLUE_TXT  = [30,   80, 180] as const
+  const WKND_BG   = [248, 248, 252] as const
+  const GRAY_TXT  = [140, 140, 160] as const
+  const WHITE     = [255, 255, 255] as const
+
+  // ── Header bar ───────────────────────────────────────────────────────────
+  const HEADER_H = 16
+  doc.setFillColor(...PRIMARY)
+  doc.rect(0, 0, PW, HEADER_H, 'F')
+  doc.setTextColor(...WHITE)
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(13)
+  doc.text(`Home Schedule  —  ${monthName} ${year}`, MARGIN, 10.5)
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(8)
+  doc.text(`Generated ${new Date().toLocaleDateString('en-CA')}`, PW - MARGIN, 10.5, { align: 'right' })
+
+  // ── Day-of-week header row ───────────────────────────────────────────────
+  const DOW_H = 8
+  const gridTop = HEADER_H
+  const colW = (PW - MARGIN * 2) / 7
+  const startX = MARGIN
+
+  DAY_LABELS.forEach((label, i) => {
+    const x = startX + i * colW
+    const isWknd = i === 0 || i === 6
+    if (isWknd) {
+      doc.setFillColor(200, 204, 240)
+    } else {
+      doc.setFillColor(...PRIMARY)
+    }
+    doc.rect(x, gridTop, colW, DOW_H, 'F')
+    doc.setTextColor(...WHITE)
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(8)
+    doc.text(label, x + colW / 2, gridTop + 5.2, { align: 'center' })
+  })
+
+  // ── Calendar grid ────────────────────────────────────────────────────────
+  const totalCells = Math.ceil((firstDow + total) / 7) * 7
+  const numRows = totalCells / 7
+  const gridAreaTop = gridTop + DOW_H
+  const gridAreaH = PH - gridAreaTop - MARGIN - 7  // leave room for legend
+  const rowH = gridAreaH / numRows
+
+  // Draw all cell backgrounds first, then borders, then text
+  for (let cell = 0; cell < totalCells; cell++) {
+    const d = cell - firstDow + 1
+    const col = cell % 7
+    const row = Math.floor(cell / 7)
+    const x = startX + col * colW
+    const y = gridAreaTop + row * rowH
+    const isWknd = col === 0 || col === 6
+    const isEmpty = d < 1 || d > total
+
+    // Cell background
+    if (isEmpty || isWknd) {
+      doc.setFillColor(...WKND_BG)
+    } else {
+      doc.setFillColor(255, 255, 255)
+    }
+    doc.rect(x, y, colW, rowH, 'F')
+
+    // Cell border
+    doc.setDrawColor(220, 220, 230)
+    doc.setLineWidth(0.2)
+    doc.rect(x, y, colW, rowH, 'S')
+
+    if (isEmpty || d < 1 || d > total) continue
+
+    const ds = sched[d] || { kitchen: null, washroom: null }
+    const dow = new Date(year, month, d).getDay()
+    const isWashroomDay = WASHROOM_DOW.has(dow)
+
+    // Day number
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(9)
+    if (isWknd) {
+      doc.setTextColor(...GRAY_TXT)
+    } else {
+      doc.setTextColor(...PRIMARY)
+    }
+    doc.text(String(d), x + 2, y + 4.5)
+
+    let textY = y + 9.5
+    const lineH = rowH < 28 ? 4.2 : 4.8
+    const PAD = 1.5
+    const labelW = colW - PAD * 2
+
+    // Kitchen chip
+    if (ds.kitchen) {
+      doc.setFillColor(...AMBER_BG)
+      doc.roundedRect(x + PAD, textY - 3, labelW, lineH, 1, 1, 'F')
+      doc.setTextColor(...AMBER_TXT)
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(6.5)
+      const kName = shorten(ds.kitchen)
+      doc.text(kName, x + PAD + labelW / 2, textY, { align: 'center', maxWidth: labelW - 1 })
+      textY += lineH + 0.8
+    }
+
+    // Washroom chip (Mon/Wed/Fri only)
+    if (isWashroomDay && ds.washroom && ds.washroom.length) {
+      doc.setFillColor(...BLUE_BG)
+      doc.roundedRect(x + PAD, textY - 3, labelW, lineH, 1, 1, 'F')
+      doc.setTextColor(...BLUE_TXT)
+      doc.setFont('helvetica', 'normal')
+      doc.setFontSize(6)
+      const wNames = ds.washroom.map(shorten).join(', ')
+      doc.text(wNames, x + PAD + labelW / 2, textY, { align: 'center', maxWidth: labelW - 1 })
+    }
+  }
+
+  // ── Legend ───────────────────────────────────────────────────────────────
+  const legY = PH - MARGIN + 1
+  doc.setFontSize(7)
+
+  const swatchW = 14, swatchH = 3.5, gap = 3
+
+  // Kitchen swatch
+  let lx = MARGIN
+  doc.setFillColor(...AMBER_BG)
+  doc.roundedRect(lx, legY - 3, swatchW, swatchH, 0.8, 0.8, 'F')
+  doc.setTextColor(...AMBER_TXT)
+  doc.setFont('helvetica', 'bold')
+  doc.text('Kitchen', lx + swatchW / 2, legY, { align: 'center' })
+
+  // Washroom swatch
+  lx += swatchW + gap
+  doc.setFillColor(...BLUE_BG)
+  doc.roundedRect(lx, legY - 3, swatchW + 4, swatchH, 0.8, 0.8, 'F')
+  doc.setTextColor(...BLUE_TXT)
+  doc.text('Washroom (Mon/Wed/Fri)', lx + (swatchW + 4) / 2, legY, { align: 'center' })
+
+  // Right-aligned note
+  doc.setFont('helvetica', 'normal')
+  doc.setTextColor(160, 160, 160)
+  doc.text('Home Schedule App', PW - MARGIN, legY, { align: 'right' })
+
+  doc.save(`schedule-${year}-${String(month + 1).padStart(2, '0')}.pdf`)
+}
+
+// ─── Component ────────────────────────────────────────────────────────────────
+export default function HomeTab() {
+  const currentUser = useStore(s => s.currentUser)
+  const schedule = useStore(s => s.schedule)
+  const [pdfLoading, setPdfLoading] = useState(false)
+
+  const now = new Date()
+  const year = now.getFullYear()
+  const month = now.getMonth()
+  const today = now.getDate()
+  const key = `${year}-${month}`
+  const sched = schedule[key] || {}
+  const hasSched = Object.keys(sched).length > 0
+  const total = getDaysInMonth(year, month)
+  const firstDay = getFirstDayOfMonth(year, month)
+  const binDays = getBinDaysForMonth(year, month)
+  const nextBins = getNextBinDays(year, month, today)
+  const myName = currentUser?.name || ''
+
+  const myUpcoming: { d: number; t: string }[] = []
+  if (hasSched) {
+    for (let d = today; d <= total; d++) {
+      const ds = sched[d]
+      if (!ds) continue
+      if (ds.kitchen === myName) myUpcoming.push({ d, t: 'kitchen' })
+      if (ds.washroom?.includes(myName)) myUpcoming.push({ d, t: 'washroom' })
+    }
+  }
+
+  async function handleDownload() {
+    setPdfLoading(true)
+    try {
+      await downloadSchedulePdf(year, month, sched)
+    } finally {
+      setPdfLoading(false)
+    }
+  }
+
+  return (
+    <div>
+      {myUpcoming.length > 0 && (
+        <div className="surf">
+          <h3 className="text-sm font-semibold text-gray-700 mb-3">Your upcoming duties</h3>
+          <div className="flex gap-3 flex-wrap">
+            {myUpcoming.slice(0, 5).map((x, i) => (
+              <div key={i} className="flex flex-col items-center gap-1.5">
+                <span className={`badge ${x.t === 'kitchen' ? 'badge-amber' : 'badge-blue'}`}>
+                  {x.t === 'kitchen' ? 'Kitchen' : 'Washroom'}
+                </span>
+                <span className="text-sm font-semibold text-gray-800">{MONTHS[month].slice(0, 3)} {x.d}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="surf">
+        <h3 className="text-sm font-semibold text-gray-700 mb-3">Next bin collection</h3>
+        <div className="grid grid-cols-3 gap-2">
+          {(Object.entries(BIN_CONFIG) as [string, typeof BIN_CONFIG.blue][]).map(([type, cfg]) => (
+            <div key={type} className={`rounded-xl p-3 text-center ${cfg.color}`}>
+              <div className="text-xs font-semibold">{cfg.label}</div>
+              <div className="text-sm font-bold mt-0.5">{nextBins[type]}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="card m-6">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold text-gray-900">{MONTHS[month]} {year}</h2>
+            {hasSched
+              ? <span className="badge badge-green">Schedule live</span>
+              : <span className="badge badge-amber">Pending</span>}
+          </div>
+
+          {hasSched && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleDownload}
+              disabled={pdfLoading}
+              className="text-xs h-7 gap-1.5"
+            >
+              {pdfLoading
+                ? <Loader2 className="w-3 h-3 animate-spin" />
+                : <Download className="w-3 h-3" />}
+              PDF
+            </Button>
+          )}
+        </div>
+
+        {!hasSched && (
+          <div className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 mb-4">
+            Schedule not published yet. Admin will generate it on the second-last day of the month.
+          </div>
+        )}
+
+        <div className="grid grid-cols-7 gap-1 mb-1">
+          {DAYS_OF_WEEK.map(d => (
+            <div key={d} className="text-[10px] text-gray-400 text-center font-medium py-1">{d}</div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-7 gap-1">
+          {Array(firstDay).fill(null).map((_, i) => <div key={`e${i}`} />)}
+          {Array.from({ length: total }, (_, i) => {
+            const d = i + 1
+            const ds = hasSched ? (sched[d] || { kitchen: null, washroom: null }) : { kitchen: null, washroom: null }
+            const isToday = d === today
+            const isMeK = ds.kitchen === myName
+            const isMeW = ds.washroom?.includes(myName)
+            const bins = binDays[d] || []
+
+            return (
+              <div
+                key={d}
+                className={`border rounded-lg p-1 min-h-[60px] text-[9px]
+                  ${isToday ? 'border-blue-400 bg-blue-50' : 'border-gray-100'}
+                  ${(isMeK || isMeW) ? 'ring-2 ring-blue-400 ring-offset-1' : ''}`}
+              >
+                <div className={`text-[11px] font-semibold mb-0.5 ${isToday ? 'text-blue-600' : 'text-gray-500'}`}>{d}</div>
+                {ds.kitchen && (
+                  <span className="block truncate px-1 py-0.5 rounded mb-0.5 bg-amber-50 text-amber-700 font-medium">
+                    {shorten(ds.kitchen)}
+                  </span>
+                )}
+                {ds.washroom && (
+                  <span className="block truncate px-1 py-0.5 rounded mb-0.5 bg-blue-50 text-blue-700 font-medium">
+                    W:{ds.washroom.map(shorten).join(',')}
+                  </span>
+                )}
+                {bins.map(b => (
+                  <span key={b} className={`block truncate px-1 py-0.5 rounded mb-0.5 font-semibold ${BIN_CONFIG[b as keyof typeof BIN_CONFIG].color}`}>
+                    {BIN_CONFIG[b as keyof typeof BIN_CONFIG].label}
+                  </span>
+                ))}
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="flex gap-2 mt-3 flex-wrap text-xs">
+          <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 font-medium">Kitchen</span>
+          <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-medium">W: Washroom</span>
+          <span className="px-2 py-0.5 rounded border-2 border-blue-400 text-gray-600 font-medium">= your duty</span>
+        </div>
+      </div>
+    </div>
+  )
+}
